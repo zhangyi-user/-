@@ -11,17 +11,24 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m' # No Color
 
-# 显示帮助信息
+DEFAULT_SERVICES="ssh docker nginx"
+DEFAULT_LOG_FILE="/var/log/syslog"
+
 show_help() {
     echo "用法: $0 [选项]"
     echo "选项:"
-    echo "  -h, --help          显示帮助信息"
-    echo "  -o, --output 目录   指定输出目录（默认: 桌面）"
+    echo "  -h, --help              显示帮助信息"
+    echo "  -o, --output 目录       指定输出目录（默认: 桌面）"
+    echo "  -s, --services 服务列表 指定要检查的服务（默认: ssh docker nginx）"
+    echo "  -l, --logfile 日志文件  指定日志文件路径（默认: /var/log/syslog）"
     echo ""
     echo "功能说明:"
     echo "  采集系统状态信息并生成快照报告，包括:"
     echo "  - 基础系统信息（CPU、内存、磁盘、运行时间）"
     echo "  - CPU占用率最高的5个进程"
+    echo "  - 网络连通性检测（ping测试、本机IP、网络延迟）"
+    echo "  - 服务状态检查"
+    echo "  - 日志摘要提醒"
     echo "  - 系统健康状态评估"
 }
 
@@ -124,7 +131,155 @@ get_top_processes() {
     fi
 }
 
-# 评估健康状态
+get_network_info() {
+    local os_type=$(detect_os)
+    local ping_target="8.8.8.8"
+    local ping_result=""
+    local latency=""
+    local local_ip=""
+    local status="未连接"
+    local icon="❌"
+    
+    if [ "$os_type" = "Linux" ] || [ "$os_type" = "macOS" ]; then
+        ping_result=$(ping -c 1 -W 3 $ping_target 2>/dev/null)
+        if [ $? -eq 0 ]; then
+            status="已连接"
+            icon="✅"
+            latency=$(echo "$ping_result" | grep -o 'time=[0-9.]*' | tail -1 | cut -d'=' -f2 | cut -d'.' -f1)
+            if [ -z "$latency" ]; then
+                latency=$(echo "$ping_result" | grep -o 'time=[0-9.]* ms' | tail -1 | awk '{print $2}')
+            fi
+            [ -z "$latency" ] && latency="N/A"
+        else
+            ping_result=$(ping -c 1 -W 3 114.114.114.114 2>/dev/null)
+            if [ $? -eq 0 ]; then
+                status="已连接"
+                icon="✅"
+                latency=$(echo "$ping_result" | grep -o 'time=[0-9.]*' | tail -1 | cut -d'=' -f2 | cut -d'.' -f1)
+                [ -z "$latency" ] && latency="N/A"
+            fi
+        fi
+        
+        if [ "$os_type" = "Linux" ]; then
+            local_ip=$(ip route get 1 2>/dev/null | awk '{print $7; exit}')
+            [ -z "$local_ip" ] && local_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+        elif [ "$os_type" = "macOS" ]; then
+            local_ip=$(ifconfig 2>/dev/null | grep "inet " | grep -v 127.0.0.1 | awk '{print $2}' | head -1)
+        fi
+    elif [ "$os_type" = "Windows" ]; then
+        ping_result=$(ping -n 1 -w 3000 $ping_target 2>/dev/null)
+        if [ $? -eq 0 ]; then
+            status="已连接"
+            icon="✅"
+            latency=$(echo "$ping_result" | grep -o 'time[=<][0-9]*' | tail -1 | cut -d'=' -f2 | cut -d'<' -f2)
+            [ -z "$latency" ] && latency="N/A"
+        fi
+        local_ip=$(ipconfig 2>/dev/null | grep -A 1 "IPv4" | grep -oE '\b[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\b' | head -1)
+    fi
+    
+    [ -z "$local_ip" ] && local_ip="N/A"
+    
+    echo "$status|$icon|$local_ip|$latency"
+}
+
+check_service_status() {
+    local service_name=$1
+    local os_type=$(detect_os)
+    local status="未知"
+    local icon="❓"
+    
+    if [ "$os_type" = "Linux" ]; then
+        if command -v systemctl &>/dev/null; then
+            if systemctl is-active --quiet "$service_name" 2>/dev/null; then
+                status="运行中"
+                icon="✅"
+            elif systemctl is-enabled --quiet "$service_name" 2>/dev/null; then
+                status="已停止"
+                icon="⚠️"
+            else
+                status="未安装"
+                icon="❌"
+            fi
+        elif command -v service &>/dev/null; then
+            if service "$service_name" status &>/dev/null; then
+                status="运行中"
+                icon="✅"
+            else
+                status="已停止"
+                icon="⚠️"
+            fi
+        fi
+    elif [ "$os_type" = "macOS" ]; then
+        if launchctl list | grep -q "$service_name" 2>/dev/null; then
+            status="运行中"
+            icon="✅"
+        elif [ -f "/Library/LaunchDaemons/com.$service_name.plist" ] || [ -f "$HOME/Library/LaunchAgents/com.$service_name.plist" ]; then
+            status="已停止"
+            icon="⚠️"
+        else
+            status="未安装"
+            icon="❌"
+        fi
+    elif [ "$os_type" = "Windows" ]; then
+        if sc query "$service_name" 2>/dev/null | grep -q "RUNNING"; then
+            status="运行中"
+            icon="✅"
+        elif sc query "$service_name" 2>/dev/null | grep -q "STOPPED"; then
+            status="已停止"
+            icon="⚠️"
+        else
+            status="未安装"
+            icon="❌"
+        fi
+    fi
+    
+    echo "$status|$icon"
+}
+
+check_all_services() {
+    local services="$1"
+    local result=""
+    
+    for service in $services; do
+        local service_info=($(check_service_status "$service"))
+        local status=$(echo "${service_info[0]}" | cut -d'|' -f1)
+        local icon=$(echo "${service_info[0]}" | cut -d'|' -f2)
+        result="${result}$(printf "%-12s : %s %s\n" "$service" "$status" "$icon")"
+    done
+    
+    echo "$result"
+}
+
+check_log_errors() {
+    local log_file="$1"
+    local os_type=$(detect_os)
+    local error_count=0
+    local warning_count=0
+    local total_errors=0
+    
+    if [ "$os_type" = "Linux" ]; then
+        if [ -f "$log_file" ]; then
+            error_count=$(grep -c "ERROR\|error\|Error" "$log_file" 2>/dev/null || echo "0")
+            warning_count=$(grep -c "WARNING\|warning\|Warning" "$log_file" 2>/dev/null || echo "0")
+        elif command -v journalctl &>/dev/null; then
+            error_count=$(journalctl --since "10 minutes ago" -p err 2>/dev/null | wc -l)
+            warning_count=$(journalctl --since "10 minutes ago" -p warning 2>/dev/null | wc -l)
+        fi
+    elif [ "$os_type" = "macOS" ]; then
+        if [ -f "/var/log/system.log" ]; then
+            error_count=$(grep -c "ERROR\|error\|Error" /var/log/system.log 2>/dev/null || echo "0")
+            warning_count=$(grep -c "WARNING\|warning\|Warning" /var/log/system.log 2>/dev/null || echo "0")
+        fi
+    elif [ "$os_type" = "Windows" ]; then
+        error_count=$(wevtutil qe System /c:100 /rd:true /f:text 2>/dev/null | grep -c "Error" || echo "0")
+        warning_count=$(wevtutil qe System /c:100 /rd:true /f:text 2>/dev/null | grep -c "Warning" || echo "0")
+    fi
+    
+    total_errors=$((error_count + warning_count))
+    
+    echo "$total_errors|$error_count|$warning_count|$log_file"
+}
+
 evaluate_health() {
     local cpu_usage=$1
     local mem_usage=$2
@@ -175,8 +330,9 @@ evaluate_health() {
 
 # 主函数
 main() {
-    # 解析命令行参数
     local output_dir="$DEFAULT_OUTPUT_DIR"
+    local services="$DEFAULT_SERVICES"
+    local log_file="$DEFAULT_LOG_FILE"
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -186,8 +342,18 @@ main() {
                 ;;
             -o|--output)
                 output_dir="$2"
-                shift # 移除参数名
-                shift # 移除参数值
+                shift
+                shift
+                ;;
+            -s|--services)
+                services="$2"
+                shift
+                shift
+                ;;
+            -l|--logfile)
+                log_file="$2"
+                shift
+                shift
                 ;;
             *)
                 echo "未知参数: $1"
@@ -197,10 +363,8 @@ main() {
         esac
     done
 
-    # 创建输出目录（如果不存在）
     mkdir -p "$output_dir" 2>/dev/null
 
-    # 采集系统信息
     local timestamp=$(date "+%Y-%m-%d %H:%M:%S")
     local computer_name=$(hostname 2>/dev/null || echo "未知主机")
     local cpu_usage=$(get_cpu_usage)
@@ -216,13 +380,11 @@ main() {
     local top_processes=$(get_top_processes)
     local health_info=($(evaluate_health $cpu_usage $mem_usage $disk_usage))
     
-    # 解析健康状态信息
     local health_status=$(echo "${health_info[0]}" | cut -d'|' -f1)
     local health_icon=$(echo "${health_info[0]}" | cut -d'|' -f2)
     local health_color_code=$(echo "${health_info[0]}" | cut -d'|' -f3)
     local health_advice=$(echo "${health_info[0]}" | cut -d'|' -f4)
     
-    # 根据颜色代码设置实际颜色值
     local health_color=""
     case "$health_color_code" in
         "GREEN") health_color=$GREEN ;;
@@ -231,13 +393,25 @@ main() {
         *) health_color=$NC ;;
     esac
 
-    # 生成文件名
+    local network_info=($(get_network_info))
+    local net_status=$(echo "${network_info[0]}" | cut -d'|' -f1)
+    local net_icon=$(echo "${network_info[0]}" | cut -d'|' -f2)
+    local net_ip=$(echo "${network_info[0]}" | cut -d'|' -f3)
+    local net_latency=$(echo "${network_info[0]}" | cut -d'|' -f4)
+    
+    local service_status=$(check_all_services "$services")
+    
+    local log_info=($(check_log_errors "$log_file"))
+    local log_total=$(echo "${log_info[0]}" | cut -d'|' -f1)
+    local log_errors=$(echo "${log_info[0]}" | cut -d'|' -f2)
+    local log_warnings=$(echo "${log_info[0]}" | cut -d'|' -f3)
+    local log_path=$(echo "${log_info[0]}" | cut -d'|' -f4)
+
     local file_timestamp=$(date "+%Y%m%d_%H%M%S")
     local safe_computer_name=$(echo "$computer_name" | sed 's/[^a-zA-Z0-9_-]/_/g')
     local filename="状态快照_${safe_computer_name}_${file_timestamp}.txt"
     local filepath="$output_dir/$filename"
 
-    # 生成报告内容
     local report="
 ================================================================================
                          系统状态快照报告
@@ -246,6 +420,7 @@ main() {
 📅 快照时间: $timestamp
 🖥️  计算机名: $computer_name
 ⏱️  运行时间: $uptime
+🌐 网络状态 : $net_status ($net_ip) 延迟 ${net_latency}ms $net_icon
 
 --------------------------------------------------------------------------------
                          基础系统信息
@@ -266,17 +441,25 @@ PID      进程名                 CPU%     MEM%
 $top_processes
 
 --------------------------------------------------------------------------------
+                         服务状态
+--------------------------------------------------------------------------------
+$service_status
+--------------------------------------------------------------------------------
                          系统健康状态评估
 --------------------------------------------------------------------------------
 状态标识: $health_icon $health_status
 诊断建议: $health_advice
+
+--------------------------------------------------------------------------------
+                         日志提醒
+--------------------------------------------------------------------------------
+【日志提醒】最近10分钟发现 $log_total 条错误日志 (查看详情: $log_path)
 
 ================================================================================
 报告已保存至: $filepath
 ================================================================================
 "
 
-    # 输出到终端（彩色）
     while IFS= read -r line; do
         if [[ "$line" == *"状态标识: $health_icon $health_status"* ]]; then
             echo -e "$health_color$line$NC"
@@ -285,7 +468,6 @@ $top_processes
         fi
     done <<< "$report"
 
-    # 保存到文件
     echo "$report" > "$filepath"
 
     echo ""
