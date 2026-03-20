@@ -1,0 +1,296 @@
+#!/bin/bash
+# 系统状态快照工具 - 轻量级系统监控脚本
+# 兼容Linux/macOS
+
+# 默认输出目录（桌面）
+DEFAULT_OUTPUT_DIR="$HOME/Desktop"
+
+# 颜色定义
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+NC='\033[0m' # No Color
+
+# 显示帮助信息
+show_help() {
+    echo "用法: $0 [选项]"
+    echo "选项:"
+    echo "  -h, --help          显示帮助信息"
+    echo "  -o, --output 目录   指定输出目录（默认: 桌面）"
+    echo ""
+    echo "功能说明:"
+    echo "  采集系统状态信息并生成快照报告，包括:"
+    echo "  - 基础系统信息（CPU、内存、磁盘、运行时间）"
+    echo "  - CPU占用率最高的5个进程"
+    echo "  - 系统健康状态评估"
+}
+
+# 检测操作系统类型
+detect_os() {
+    case "$(uname -s)" in
+        Darwin*) echo "macOS" ;;
+        Linux*) echo "Linux" ;;
+        MINGW*|MSYS*|CYGWIN*) echo "Windows" ;;
+        *) echo "Unknown" ;;
+    esac
+}
+
+# 获取CPU使用率
+get_cpu_usage() {
+    local os_type=$(detect_os)
+    if [ "$os_type" = "Linux" ]; then
+        # Linux: 使用top命令获取CPU使用率
+        top -bn2 -d0.1 2>/dev/null | grep "Cpu(s)" | tail -n1 | awk '{print 100 - $8}' | cut -d. -f1
+    elif [ "$os_type" = "macOS" ]; then
+        # macOS: 使用top命令获取CPU使用率
+        top -l2 -n0 -s0 2>/dev/null | grep "CPU usage" | tail -n1 | awk '{print $3+$5}' | cut -d. -f1
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows (Git Bash): 使用WMIC获取CPU使用率
+        echo "0"  # 简化处理，Windows下可能需要其他方式
+    else
+        echo "0"
+    fi
+}
+
+# 获取内存使用情况
+get_memory_info() {
+    local os_type=$(detect_os)
+    if [ "$os_type" = "Linux" ]; then
+        # Linux: 使用free命令
+        free -m 2>/dev/null | awk 'NR==2 {printf "%.0f %.0f %.1f", $2, $3, $3*100/$2}'
+    elif [ "$os_type" = "macOS" ]; then
+        # macOS: 使用vm_stat和sysctl
+        local total=$(sysctl -n hw.memsize 2>/dev/null | awk '{print $1/1024/1024}')
+        local used=$(vm_stat 2>/dev/null | grep "Pages active" | awk '{print $3*4096/1024/1024}')
+        local usage=$(echo "$used $total" | awk '{printf "%.1f", $1*100/$2}')
+        echo "$total $used $usage" | awk '{printf "%.0f %.0f %.1f", $1, $2, $3}'
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows (Git Bash): 简化处理
+        echo "0 0 0"
+    else
+        echo "0 0 0"
+    fi
+}
+
+# 获取磁盘使用情况（根分区）
+get_disk_info() {
+    local os_type=$(detect_os)
+    if [ "$os_type" = "Linux" ] || [ "$os_type" = "macOS" ]; then
+        df -h / 2>/dev/null | awk 'NR==2 {print $2, $3, $5}' | sed 's/%//'
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows (Git Bash): 获取C盘使用情况
+        df -h /c 2>/dev/null | awk 'NR==2 {print $2, $3, $5}' | sed 's/%//'
+    else
+        echo "0 0 0"
+    fi
+}
+
+# 获取系统运行时间
+get_uptime() {
+    local os_type=$(detect_os)
+    if [ "$os_type" = "Linux" ]; then
+        uptime -p 2>/dev/null | sed 's/up //' || uptime | awk -F, '{print $1}' | sed 's/.*up //'
+    elif [ "$os_type" = "macOS" ]; then
+        uptime | awk -F, '{print $1}' | sed 's/.*up //'
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows (Git Bash): 使用WMIC获取系统启动时间
+        echo "未知"  # 简化处理
+    else
+        echo "未知"
+    fi
+}
+
+# 获取TOP进程
+get_top_processes() {
+    local os_type=$(detect_os)
+    local result=""
+    
+    if [ "$os_type" = "Linux" ]; then
+        # Linux: 获取CPU最高的5个进程
+        result=$(ps -eo pid,comm,%cpu,%mem --sort=-%cpu 2>/dev/null | awk 'NR>1 && NR<=6 {printf "%-8s %-20s %-8s %-8s\n", $1, $2, $3, $4}')
+    elif [ "$os_type" = "macOS" ]; then
+        # macOS: 获取CPU最高的5个进程
+        result=$(ps -eo pid,comm,%cpu,%mem 2>/dev/null | sort -k3 -r | awk 'NR>1 && NR<=6 {printf "%-8s %-20s %-8s %-8s\n", $1, $2, $3, $4}')
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows (Git Bash): 获取进程信息
+        result=$(ps -eo pid,comm,%cpu,%mem 2>/dev/null | sort -k3 -r | awk 'NR>1 && NR<=6 {printf "%-8s %-20s %-8s %-8s\n", $1, $2, $3, $4}')
+    fi
+    
+    # 检查结果是否为空或只包含空白字符
+    if [ -z "$result" ] || [ -z "$(echo "$result" | tr -d '[:space:]')" ]; then
+        echo "无法获取进程信息"
+    else
+        echo "$result"
+    fi
+}
+
+# 评估健康状态
+evaluate_health() {
+    local cpu_usage=$1
+    local mem_usage=$2
+    local disk_usage=$3
+
+    # 转换为整数以便比较（移除非数字字符）
+    cpu_int=$(echo "$cpu_usage" | sed 's/[^0-9.]//g' | cut -d. -f1)
+    mem_int=$(echo "$mem_usage" | sed 's/[^0-9.]//g' | cut -d. -f1)
+    disk_int=$(echo "$disk_usage" | sed 's/[^0-9.]//g' | cut -d. -f1)
+
+    # 确保值在合理范围内
+    cpu_int=$((cpu_int > 100 ? 100 : cpu_int < 0 ? 0 : cpu_int))
+    mem_int=$((mem_int > 100 ? 100 : mem_int < 0 ? 0 : mem_int))
+    disk_int=$((disk_int > 100 ? 100 : disk_int < 0 ? 0 : disk_int))
+
+    # 初始化状态
+    local status="正常"
+    local icon="✅"
+    local color_code="GREEN"
+    local color=$GREEN
+    local advice="系统运行正常"
+
+    # 检查是否有指标超过85%
+    if [ $cpu_int -gt 85 ] || [ $mem_int -gt 85 ] || [ $disk_int -gt 85 ]; then
+        status="危险"
+        icon="🔴"
+        color_code="RED"
+        color=$RED
+        advice="系统资源严重不足，请立即处理"
+    # 检查是否有指标在70%-85%之间
+    elif [ $cpu_int -ge 70 ] || [ $mem_int -ge 70 ] || [ $disk_int -ge 70 ]; then
+        status="警告"
+        icon="⚠️"
+        color_code="YELLOW"
+        color=$YELLOW
+        # 确定具体哪个资源有问题
+        if [ $cpu_int -ge 70 ]; then
+            advice="CPU使用较高，建议关闭不必要的程序"
+        elif [ $mem_int -ge 70 ]; then
+            advice="内存使用较高，建议清理内存"
+        else
+            advice="磁盘空间不足，建议清理文件"
+        fi
+    fi
+
+    echo "$status|$icon|$color_code|$advice"
+}
+
+# 主函数
+main() {
+    # 解析命令行参数
+    local output_dir="$DEFAULT_OUTPUT_DIR"
+
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -h|--help)
+                show_help
+                exit 0
+                ;;
+            -o|--output)
+                output_dir="$2"
+                shift # 移除参数名
+                shift # 移除参数值
+                ;;
+            *)
+                echo "未知参数: $1"
+                show_help
+                exit 1
+                ;;
+        esac
+    done
+
+    # 创建输出目录（如果不存在）
+    mkdir -p "$output_dir" 2>/dev/null
+
+    # 采集系统信息
+    local timestamp=$(date "+%Y-%m-%d %H:%M:%S")
+    local computer_name=$(hostname 2>/dev/null || echo "未知主机")
+    local cpu_usage=$(get_cpu_usage)
+    local mem_info=($(get_memory_info))
+    local mem_total=${mem_info[0]:-0}
+    local mem_used=${mem_info[1]:-0}
+    local mem_usage=${mem_info[2]:-0}
+    local disk_info=($(get_disk_info))
+    local disk_total=${disk_info[0]:-0}
+    local disk_used=${disk_info[1]:-0}
+    local disk_usage=${disk_info[2]:-0}
+    local uptime=$(get_uptime)
+    local top_processes=$(get_top_processes)
+    local health_info=($(evaluate_health $cpu_usage $mem_usage $disk_usage))
+    
+    # 解析健康状态信息
+    local health_status=$(echo "${health_info[0]}" | cut -d'|' -f1)
+    local health_icon=$(echo "${health_info[0]}" | cut -d'|' -f2)
+    local health_color_code=$(echo "${health_info[0]}" | cut -d'|' -f3)
+    local health_advice=$(echo "${health_info[0]}" | cut -d'|' -f4)
+    
+    # 根据颜色代码设置实际颜色值
+    local health_color=""
+    case "$health_color_code" in
+        "GREEN") health_color=$GREEN ;;
+        "YELLOW") health_color=$YELLOW ;;
+        "RED") health_color=$RED ;;
+        *) health_color=$NC ;;
+    esac
+
+    # 生成文件名
+    local file_timestamp=$(date "+%Y%m%d_%H%M%S")
+    local safe_computer_name=$(echo "$computer_name" | sed 's/[^a-zA-Z0-9_-]/_/g')
+    local filename="状态快照_${safe_computer_name}_${file_timestamp}.txt"
+    local filepath="$output_dir/$filename"
+
+    # 生成报告内容
+    local report="
+================================================================================
+                         系统状态快照报告
+================================================================================
+
+📅 快照时间: $timestamp
+🖥️  计算机名: $computer_name
+⏱️  运行时间: $uptime
+
+--------------------------------------------------------------------------------
+                         基础系统信息
+--------------------------------------------------------------------------------
+CPU 使用率:  $cpu_usage%
+内存总量:    ${mem_total} MB
+内存已用:    ${mem_used} MB
+内存使用率:  $mem_usage%
+磁盘总量:    $disk_total
+磁盘已用:    $disk_used
+磁盘使用率:  $disk_usage%
+
+--------------------------------------------------------------------------------
+                         TOP 5 进程（按CPU使用率）
+--------------------------------------------------------------------------------
+PID      进程名                 CPU%     MEM%
+-------- -------------------- -------- --------
+$top_processes
+
+--------------------------------------------------------------------------------
+                         系统健康状态评估
+--------------------------------------------------------------------------------
+状态标识: $health_icon $health_status
+诊断建议: $health_advice
+
+================================================================================
+报告已保存至: $filepath
+================================================================================
+"
+
+    # 输出到终端（彩色）
+    while IFS= read -r line; do
+        if [[ "$line" == *"状态标识: $health_icon $health_status"* ]]; then
+            echo -e "$health_color$line$NC"
+        else
+            echo -e "$line"
+        fi
+    done <<< "$report"
+
+    # 保存到文件
+    echo "$report" > "$filepath"
+
+    echo ""
+    echo -e "${GREEN}报告已成功生成!${NC}"
+}
+
+# 执行主函数
+main "$@"
