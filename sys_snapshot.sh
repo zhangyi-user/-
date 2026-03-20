@@ -27,12 +27,29 @@ show_help() {
 
 # 检测操作系统类型
 detect_os() {
-    case "$(uname -s)" in
-        Darwin*) echo "macOS" ;;
-        Linux*) echo "Linux" ;;
-        MINGW*|MSYS*|CYGWIN*) echo "Windows" ;;
-        *) echo "Unknown" ;;
-    esac
+    # 首先尝试使用uname检测
+    if command -v uname >/dev/null 2>&1; then
+        case "$(uname -s)" in
+            Darwin*) echo "macOS" ;;
+            Linux*) echo "Linux" ;;
+            MINGW*|MSYS*|CYGWIN*) echo "Windows" ;;
+            *) 
+                # 检查是否为Windows环境
+                if command -v cmd.exe >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1; then
+                    echo "Windows"
+                else
+                    echo "Unknown"
+                fi
+                ;;
+        esac
+    else
+        # 如果uname不可用，检查是否为Windows环境
+        if command -v cmd.exe >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1; then
+            echo "Windows"
+        else
+            echo "Unknown"
+        fi
+    fi
 }
 
 # 获取CPU使用率
@@ -100,6 +117,85 @@ get_uptime() {
     fi
 }
 
+# 检测网络连通性
+check_network() {
+    local os_type=$(detect_os)
+    local ping_targets=("8.8.8.8" "114.114.114.114")
+    local connected=false
+    local latency="N/A"
+    
+    for target in "${ping_targets[@]}"; do
+        if [ "$os_type" = "Linux" ] || [ "$os_type" = "macOS" ]; then
+            # Linux/macOS: ping一次，超时2秒
+            ping_result=$(ping -c 1 -W 2 "$target" 2>/dev/null)
+            if [ $? -eq 0 ]; then
+                connected=true
+                # 提取延迟时间（支持英文格式: time=75ms）
+                latency=$(echo "$ping_result" | grep -oE 'time=[0-9.]+' | cut -d= -f2 | awk '{printf "%.0f", $1}')
+                break
+            fi
+        elif [ "$os_type" = "Windows" ]; then
+            # Windows: ping一次，超时2秒
+            ping_result=$(ping -n 1 -w 2000 "$target" 2>/dev/null)
+            if [ $? -eq 0 ]; then
+                connected=true
+                # 提取延迟时间（支持中英文格式: time=75ms 或 时间=75ms 或 时间<1ms）
+                # 先检查是否有<1ms的情况
+                if echo "$ping_result" | grep -qi '<1ms\|时间<1'; then
+                    latency="1"
+                else
+                    # 提取=数字ms格式，使用简单的awk提取
+                    latency=$(echo "$ping_result" | awk -F'[=<]' '/ms/ {print $2}' | grep -oE '[0-9]+' | head -1)
+                fi
+                break
+            fi
+        fi
+    done
+    
+    # 确保latency是有效的数字
+    if ! echo "$latency" | grep -qE '^[0-9]+$'; then
+        latency="N/A"
+    fi
+    
+    echo "$connected|$latency"
+}
+
+# 获取内网IP地址
+get_internal_ip() {
+    local os_type=$(detect_os)
+    local ip="N/A"
+    
+    if [ "$os_type" = "Linux" ]; then
+        # Linux: 使用ip命令获取
+        ip=$(ip route get 1 2>/dev/null | grep -oP 'src \K\S+' | head -1)
+        if [ -z "$ip" ] || [ "$ip" = "127.0.0.1" ]; then
+            ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+        fi
+    elif [ "$os_type" = "macOS" ]; then
+        # macOS: 使用ifconfig获取
+        ip=$(ifconfig 2>/dev/null | grep -E 'inet ' | grep -v '127.0.0.1' | awk '{print $2}' | head -1)
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows: 使用简单直接的方式获取IP
+        # 先获取所有IPv4地址，然后过滤
+        ip=$(ipconfig 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | grep -vE '^127\.|^255\.' | head -1)
+    fi
+    
+    # 如果获取失败，尝试使用hostname命令
+    if [ -z "$ip" ] || [ "$ip" = "127.0.0.1" ]; then
+        ip=$(hostname -i 2>/dev/null | awk '{print $1}' 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' 2>/dev/null)
+    fi
+    
+    # 清理输出中的空白字符和Windows换行符
+    ip=$(echo "$ip" | tr -d '\r\n ' | head -1)
+    
+    # 确保返回有效的IP格式
+    if echo "$ip" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+        echo "$ip"
+    else
+        echo "N/A"
+    fi
+}
+
 # 获取TOP进程
 get_top_processes() {
     local os_type=$(detect_os)
@@ -122,6 +218,148 @@ get_top_processes() {
     else
         echo "$result"
     fi
+}
+
+# 默认服务列表
+DEFAULT_SERVICES=("ssh" "docker" "nginx" "cron" "systemd")
+
+# 检查单个服务状态
+check_service() {
+    local service=$1
+    local os_type=$(detect_os)
+    local status="stopped"
+    
+    if [ "$os_type" = "Linux" ]; then
+        # Linux: 使用systemctl或service命令
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl is-active --quiet "$service" 2>/dev/null && status="running"
+        elif command -v service >/dev/null 2>&1; then
+            service "$service" status 2>/dev/null | grep -qE 'running|active|start' && status="running"
+        else
+            # 尝试检查进程是否存在
+            pgrep -x "$service" >/dev/null 2>&1 && status="running"
+        fi
+    elif [ "$os_type" = "macOS" ]; then
+        # macOS: 使用launchctl或检查进程
+        launchctl list | grep -q "$service" 2>/dev/null && status="running"
+        pgrep -x "$service" >/dev/null 2>&1 && status="running"
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows: 使用sc命令或tasklist
+        sc query "$service" 2>/dev/null | grep -q "STOPPED" || status="running"
+        tasklist | grep -qi "$service" 2>/dev/null && status="running"
+    fi
+    
+    echo "$status"
+}
+
+# 获取要检查的服务列表
+get_services() {
+    local services=()
+    
+    # 首先检查配置文件
+    if [ -f "$HOME/.sys_snapshot_services" ]; then
+        mapfile -t services < "$HOME/.sys_snapshot_services"
+    elif [ -f "/etc/sys_snapshot_services" ]; then
+        mapfile -t services < "/etc/sys_snapshot_services"
+    else
+        services=("${DEFAULT_SERVICES[@]}")
+    fi
+    
+    # 过滤空行和注释
+    local filtered=()
+    for s in "${services[@]}"; do
+        if [[ ! "$s" =~ ^# ]] && [[ ! -z "$s" ]]; then
+            filtered+=("$s")
+        fi
+    done
+    
+    # 如果过滤后为空，使用默认列表
+    if [ ${#filtered[@]} -eq 0 ]; then
+        filtered=("${DEFAULT_SERVICES[@]}")
+    fi
+    
+    echo "${filtered[@]}"
+}
+
+# 检查最近10分钟的日志错误
+check_log_errors() {
+    local os_type=$(detect_os)
+    local error_count=0
+    local warning_count=0
+    local log_file=""
+    
+    # 确定日志文件位置
+    if [ "$os_type" = "Linux" ]; then
+        log_file="/var/log/syslog"
+        [ -f "/var/log/messages" ] && log_file="/var/log/messages"
+    elif [ "$os_type" = "macOS" ]; then
+        log_file="/var/log/system.log"
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows: 使用PowerShell获取事件日志
+        log_file="Windows Event Log"
+    fi
+    
+    if [ "$os_type" = "Linux" ] || [ "$os_type" = "macOS" ]; then
+        # 检查日志文件是否存在并可读
+        if [ -f "$log_file" ] && [ -r "$log_file" ]; then
+            # 获取10分钟前的时间戳（Unix时间）
+            local ten_min_ago=$(date -d "-10 minutes" +"%s" 2>/dev/null || date -v-10M +"%s" 2>/dev/null)
+            
+            if [ -n "$ten_min_ago" ]; then
+                # 使用gawk解析日志时间并统计错误/警告
+                error_count=$(gawk -v cutoff="$ten_min_ago" '
+                BEGIN {
+                    # 定义月份缩写到数字的映射
+                    months["Jan"] = "01"; months["Feb"] = "02"; months["Mar"] = "03";
+                    months["Apr"] = "04"; months["May"] = "05"; months["Jun"] = "06";
+                    months["Jul"] = "07"; months["Aug"] = "08"; months["Sep"] = "09";
+                    months["Oct"] = "10"; months["Nov"] = "11"; months["Dec"] = "12";
+                }
+                {
+                    # 解析syslog格式: "Jan  1 12:00:00"
+                    month = $1;
+                    day = $2;
+                    time = $3;
+                    
+                    # 转换为YYYY-MM-DD HH:MM:SS格式
+                    gsub(/:/, " ", time);
+                    split(time, t, " ");
+                    
+                    # 使用当前年份（简化处理）
+                    year = strftime("%Y");
+                    
+                    # 构建日期时间字符串
+                    datetime = sprintf("%s %s %s %s %s %s", year, months[month], day, t[1], t[2], t[3]);
+                    
+                    # 转换为Unix时间戳
+                    cmd = "date -d \"" datetime "\" +%s 2>/dev/null";
+                    cmd | getline timestamp;
+                    close(cmd);
+                    
+                    # 检查是否在最近10分钟内并且包含ERROR/WARNING
+                    if (timestamp >= cutoff && $0 ~ /ERROR|error|Error|WARNING|warning|Warning/) {
+                        if ($0 ~ /ERROR|error|Error/) {
+                            error_count++;
+                        } else {
+                            warning_count++;
+                        }
+                    }
+                }
+                END {
+                    print error_count;
+                }' "$log_file" 2>/dev/null || echo "0")
+            else
+                # 如果无法获取时间戳，使用简单的grep统计
+                error_count=$(grep -c -i "error" "$log_file" 2>/dev/null | head -20 || echo "0")
+            fi
+        fi
+    elif [ "$os_type" = "Windows" ]; then
+        # Windows: 使用PowerShell检查最近10分钟的错误事件
+        error_count=$(powershell.exe -Command "(Get-WinEvent -LogName System -ErrorAction SilentlyContinue | Where-Object { \$_.LevelDisplayName -eq 'Error' -and \$_.TimeCreated -gt (Get-Date).AddMinutes(-10) }).Count" 2>/dev/null || echo "0")
+    fi
+    
+    # 确保返回数字
+    echo "${error_count:-0}|${warning_count:-0}|${log_file:-N/A}"
 }
 
 # 评估健康状态
@@ -230,6 +468,53 @@ main() {
         "RED") health_color=$RED ;;
         *) health_color=$NC ;;
     esac
+    
+    # 采集网络信息
+    local network_info=($(check_network))
+    local network_connected=$(echo "${network_info[0]}" | cut -d'|' -f1)
+    local network_latency=$(echo "${network_info[0]}" | cut -d'|' -f2)
+    local internal_ip=$(get_internal_ip)
+    
+    # 格式化网络状态显示
+    local network_status=""
+    if [ "$network_connected" = "true" ]; then
+        # 处理延迟显示（只有有效数字时才显示ms）
+        local latency_display=""
+        if echo "$network_latency" | grep -qE '^[0-9]+$'; then
+            latency_display=" 延迟 ${network_latency}ms"
+        fi
+        network_status="已连接 ($internal_ip)${latency_display} ✅"
+    else
+        network_status="未连接 ⚠️"
+    fi
+    
+    # 采集服务状态信息
+    local services=($(get_services))
+    local service_status_block="【服务状态】\n"
+    
+    for service in "${services[@]}"; do
+        local status=$(check_service "$service")
+        if [ "$status" = "running" ]; then
+            service_status_block+=$(printf "%-8s: 运行中 ✅\n" "$service")
+        else
+            service_status_block+=$(printf "%-8s: 已停止 ⚠️\n" "$service")
+        fi
+    done
+    
+    # 采集日志信息
+    local log_info=($(check_log_errors))
+    local log_error_count=$(echo "${log_info[0]}" | cut -d'|' -f1)
+    local log_warning_count=$(echo "${log_info[0]}" | cut -d'|' -f2)
+    local log_file=$(echo "${log_info[0]}" | cut -d'|' -f3)
+    local total_issues=$((log_error_count + log_warning_count))
+    
+    # 格式化日志提醒
+    local log_reminder=""
+    if [ $total_issues -gt 0 ]; then
+        log_reminder="【日志提醒】最近10分钟发现 ${total_issues} 条异常日志 (查看详情: ${log_file})"
+    else
+        log_reminder="【日志提醒】最近10分钟无新错误 ✅"
+    fi
 
     # 生成文件名
     local file_timestamp=$(date "+%Y%m%d_%H%M%S")
@@ -246,6 +531,7 @@ main() {
 📅 快照时间: $timestamp
 🖥️  计算机名: $computer_name
 ⏱️  运行时间: $uptime
+🌐 网络状态: $network_status
 
 --------------------------------------------------------------------------------
                          基础系统信息
@@ -270,6 +556,12 @@ $top_processes
 --------------------------------------------------------------------------------
 状态标识: $health_icon $health_status
 诊断建议: $health_advice
+
+--------------------------------------------------------------------------------
+                         服务状态检查
+--------------------------------------------------------------------------------
+$service_status_block
+$log_reminder
 
 ================================================================================
 报告已保存至: $filepath
